@@ -10,6 +10,7 @@
     "@modelcontextprotocol/sdk": "^1.12.1",
     "adm-zip": "^0.5.16",
     "agents": "^0.0.67",
+    "fflate": "^0.8.3",
     "mammoth": "^1.11.0",
     "pg": "^8.20.0",
     "zod": "^3.24.0"
