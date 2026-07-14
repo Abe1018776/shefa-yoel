@@ -1,6 +1,7 @@
 import { BrowserRouter, Routes, Route, Link, useLocation } from 'react-router-dom'
 import Viewer from './pages/Viewer'
 import Compare from './pages/Compare'
+import Import from './pages/Import'
 
 function Nav() {
   const { pathname } = useLocation()
@@ -11,6 +12,7 @@ function Nav() {
     }}>
       <Link to="/" style={{ fontWeight: pathname === '/' ? 700 : 400 }}>צפייה</Link>
       <Link to="/compare" style={{ fontWeight: pathname === '/compare' ? 700 : 400 }}>השוואה</Link>
+      <Link to="/import" style={{ fontWeight: pathname === '/import' ? 700 : 400 }}>ייבוא</Link>
     </nav>
   )
 }
@@ -22,6 +24,7 @@ export default function App() {
       <Routes>
         <Route path="/" element={<Viewer />} />
         <Route path="/compare" element={<Compare />} />
+        <Route path="/import" element={<Import />} />
       </Routes>
     </BrowserRouter>
   )

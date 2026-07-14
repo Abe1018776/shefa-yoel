@@ -1,6 +1,8 @@
 // Shefa Yoel MCP Server — Stateless Cloudflare Worker
 // Implements MCP protocol via Streamable HTTP (POST /mcp) and SSE (GET /sse)
 
+import { parseChapterDocx, type Lesson } from "./docx";
+
 const SUPABASE_URL = "https://idbvezfpkodmohebrwkc.supabase.co";
 const SUPABASE_KEY =
   "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlkYnZlemZwa29kbW9oZWJyd2tjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzI3NzQ2MjIsImV4cCI6MjA4ODM1MDYyMn0.l3Y4NJuo8b4L1sQrf27C82dWMkQFDwuRFF4Wk93ZJqA";
@@ -1119,6 +1121,162 @@ async function handleMcpMessage(msg: any): Promise<any> {
 }
 
 // ═══════════════════════════════════════════════════════════════
+//  DOCX CHAPTER IMPORT  (server-side parse → preview / insert-only commit)
+// ═══════════════════════════════════════════════════════════════
+
+async function readUploadedDocx(request: Request): Promise<{
+  bytes: Uint8Array;
+  commit: boolean;
+  chapter?: string;
+  chapter_desc?: string;
+}> {
+  const ct = request.headers.get("content-type") || "";
+  const url = new URL(request.url);
+  let commit = url.searchParams.get("commit") === "true";
+  let chapter = url.searchParams.get("chapter") || undefined;
+  let chapter_desc = url.searchParams.get("chapter_desc") || undefined;
+
+  if (ct.includes("multipart/form-data")) {
+    const form = await request.formData();
+    const file = form.get("file");
+    if (!file || typeof file === "string") throw new Error("No 'file' field in upload");
+    const buf = new Uint8Array(await (file as File).arrayBuffer());
+    if (form.get("commit") != null) commit = String(form.get("commit")) === "true";
+    if (form.get("chapter")) chapter = String(form.get("chapter"));
+    if (form.get("chapter_desc")) chapter_desc = String(form.get("chapter_desc"));
+    return { bytes: buf, commit, chapter, chapter_desc };
+  }
+  // raw body (application/octet-stream) — params come from the query string
+  const buf = new Uint8Array(await request.arrayBuffer());
+  return { bytes: buf, commit, chapter, chapter_desc };
+}
+
+async function handleImportDocx(request: Request, _url: URL): Promise<Response> {
+  const { bytes, commit, chapter, chapter_desc } = await readUploadedDocx(request);
+  if (!bytes || bytes.byteLength === 0) {
+    return Response.json({ error: "Empty upload" }, { status: 400, headers: CORS });
+  }
+  // .docx (and any zip) starts with "PK\x03\x04"
+  if (!(bytes[0] === 0x50 && bytes[1] === 0x4b)) {
+    return Response.json({ error: "File is not a .docx (zip) document" }, { status: 400, headers: CORS });
+  }
+
+  const parsed = parseChapterDocx(bytes, { chapter, chapter_desc });
+
+  if (!parsed.chapter) {
+    return Response.json(
+      {
+        error:
+          "Could not determine the chapter number. Add a 'chapter' field (e.g. ה) and retry.",
+        detected: parsed.detected,
+      },
+      { status: 422, headers: CORS }
+    );
+  }
+
+  // Collision check against existing lessons for this chapter
+  const existingRows: Array<{ id: string }> =
+    (await sb(`lessons?chapter=eq.${encodeURIComponent(parsed.chapter)}&select=id`)) || [];
+  const existing = new Set(existingRows.map((r) => r.id));
+
+  const annotate = (l: Lesson) => ({
+    id: l.id,
+    point_number: l.point_number,
+    title: l.human_title,
+    footnote_count: l.footnote_refs.length,
+    exists: existing.has(l.id),
+  });
+
+  const collisions = parsed.lessons.filter((l) => existing.has(l.id)).map((l) => l.id);
+  const newLessons = parsed.lessons.filter((l) => !existing.has(l.id));
+
+  const preview = {
+    chapter: parsed.chapter,
+    chapter_desc: parsed.chapter_desc,
+    detected: parsed.detected,
+    footnote_count: parsed.footnoteCount,
+    sections: parsed.sections.map((s) => ({
+      heading: s.heading,
+      seif_count: s.lessons.length,
+      seifim: s.lessons.map(annotate),
+    })),
+    counts: {
+      sections: parsed.sections.length,
+      lessons: parsed.lessons.length,
+      new: newLessons.length,
+      colliding: collisions.length,
+    },
+    collisions,
+    warnings: parsed.lessons.length === 0
+      ? ["No seifim were parsed — the file may not use the expected 'Heading 2' / 'List Paragraph' styles."]
+      : [],
+  };
+
+  if (!commit) {
+    return Response.json({ mode: "preview", ...preview }, { headers: CORS });
+  }
+
+  // ── commit: insert-only. Never overwrite an existing lesson id. ──
+  let inserted = 0;
+  let insertedSources = 0;
+  const failed: Array<{ id: string; error: string }> = [];
+
+  for (const l of newLessons) {
+    try {
+      await sb("lessons", {
+        method: "POST",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify({
+          id: l.id,
+          chapter: l.chapter,
+          chapter_desc: l.chapter_desc,
+          section: l.section,
+          section_heading: l.section_heading,
+          point_number: l.point_number,
+          human_title: l.human_title,
+          human_body: l.human_body,
+          status: "imported",
+          updated_at: new Date().toISOString(),
+        }),
+      });
+      inserted += 1;
+      for (const src of l.sources) {
+        await sb("lesson_sources", {
+          method: "POST",
+          headers: { Prefer: "return=minimal" },
+          body: JSON.stringify({
+            lesson_id: l.id,
+            source_type: src.source_type,
+            sefer: src.sefer,
+            location: src.location,
+            raw_text: src.raw_text,
+            language: src.language,
+            footnote_number: src.footnote_number,
+          }),
+        });
+        insertedSources += 1;
+      }
+    } catch (e: any) {
+      failed.push({ id: l.id, error: e.message });
+    }
+  }
+
+  return Response.json(
+    {
+      mode: "commit",
+      chapter: parsed.chapter,
+      inserted,
+      skipped_existing: collisions.length,
+      inserted_sources: insertedSources,
+      failed,
+      collisions,
+      counts: preview.counts,
+    },
+    { headers: CORS }
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════
 //  CORS
 // ═══════════════════════════════════════════════════════════════
 
@@ -1216,6 +1374,15 @@ export default {
         const { lesson_id, generated_title, generated_body } = await request.json() as any;
         const data = await saveNewVersion(lesson_id, generated_title, generated_body);
         return Response.json(data, { headers: CORS });
+      } catch (e: any) {
+        return Response.json({ error: e.message }, { status: 500, headers: CORS });
+      }
+    }
+
+    // ── Server-side .docx chapter import (upload → parse → preview/commit) ──
+    if (url.pathname === "/api/import-docx" && request.method === "POST") {
+      try {
+        return await handleImportDocx(request, url);
       } catch (e: any) {
         return Response.json({ error: e.message }, { status: 500, headers: CORS });
       }
